@@ -1,0 +1,124 @@
+name: Import Kernel Source from Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: 'Upstream repository (owner/repo)'
+        required: true
+        default: 'Magma-71453/xiaomi-mipad5pro-archlinuxarm'
+      release_tag:
+        description: 'Optional exact release tag (leave empty to auto-pick latest kernel release)'
+        required: false
+        default: ''
+      tarball_url:
+        description: 'Optional direct tarball URL (overrides API lookup if set)'
+        required: false
+        default: ''
+      target_branch:
+        description: 'Target branch to push extracted source'
+        required: true
+        default: 'kernel-src'
+      commit_message:
+        description: 'Commit message (leave empty to use current date & time)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  import-source:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve kernel tarball URL
+        id: resolve
+        env:
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          DIRECT_URL: ${{ inputs.tarball_url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${DIRECT_URL}" ]; then
+            echo "url=${DIRECT_URL}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [ -n "${RELEASE_TAG}" ]; then
+            API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${RELEASE_TAG}"
+          else
+            API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/releases?per_page=30"
+          fi
+
+          RELEASE_JSON=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "${API_URL}")
+
+          URL=$(echo "${RELEASE_JSON}" | jq -r '
+            [
+              (if type == "array" then . else [.] end)
+              | .[]
+              | select((.tag_name | test("kernel"; "i")) or (.name | test("kernel"; "i")))
+              | .assets[]?
+              | select(.name | test("\\.tar\\.(gz|xz|zst)$"; "i"))
+              | select(.name | test("pacman"; "i") | not)
+              | .browser_download_url
+            ][0] // empty
+          ')
+
+          if [ -z "${URL}" ]; then
+            echo "Failed to find a kernel source tarball in ${UPSTREAM_REPO} releases." >&2
+            exit 1
+          fi
+
+          echo "Resolved kernel tarball URL: ${URL}"
+          echo "url=${URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download and extract kernel tarball
+        env:
+          TARBALL_URL: ${{ steps.resolve.outputs.url }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p /tmp/kernel-import /tmp/kernel-src
+          FILENAME="$(basename "${TARBALL_URL%%\?*}")"
+          ARCHIVE_PATH="/tmp/kernel-import/${FILENAME}"
+
+          curl -fSL --retry 5 --retry-delay 3 -o "${ARCHIVE_PATH}" "${TARBALL_URL}"
+
+          if [[ "${FILENAME}" == *.tar.zst ]] && ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zstd
+          fi
+
+          tar -xf "${ARCHIVE_PATH}" --strip-components=1 --exclude='.git' -C /tmp/kernel-src
+
+      - name: Commit and push to kernel-src
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          CUSTOM_MSG: ${{ inputs.commit_message }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          cd /tmp/kernel-src
+          git init -b "${TARGET_BRANCH}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -n "${CUSTOM_MSG}" ]; then
+            COMMIT_MSG="${CUSTOM_MSG}"
+          else
+            COMMIT_MSG="sync: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')"
+          fi
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -q -m "${COMMIT_MSG}"
+          echo "Committed $(git rev-parse --short HEAD): ${COMMIT_MSG} ($(git ls-files | wc -l) files)"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin "HEAD:refs/heads/${TARGET_BRANCH}"
